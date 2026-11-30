@@ -1,11 +1,16 @@
-// Factory-floor safety monitor - v2 (FreeRTOS)
-// One task per sensor + one alert task. Sensors send readings through a queue.
+// Factory-floor safety monitor - v3 (FreeRTOS + mutex)
 //
-//   tempTask  --/
-//   vibTask   ---+--> readingQueue --> alertTask --> buzzer, LED, Serial
-//   gasTask   --/
+//   tempTask  --\
+//   vibTask   ---+--> readingQueue --> alertTask --> buzzer, LED
+//   gasTask   --/                          |
+//                                          v  (writes, under mutex)
+//                                   shared "status"
+//                                          |  (reads, under mutex)
+//                                          v
+//                                     reportTask --> Serial
 //
-// Sensors: DS18B20 (temperature), ADXL345 (vibration), MQ-5 (gas)
+// reportTask stands in for the Wi-Fi/MQTT task we will add later:
+// any task that only needs the LATEST state reads the shared status.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -27,7 +32,7 @@
 #define REG_DATAX0       0x32
 #define ADXL_LSB_G       0.0039f
 
-// ---------- Thresholds: copy YOUR tuned values from the v1 prototype ----------
+// ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
 const int      GAS_LIMIT_ADC     = 1600;
 const float    VIBRATION_LIMIT_G = 0.3f;
@@ -41,7 +46,24 @@ struct Reading {
   float    value;
 };
 
-QueueHandle_t readingQueue;   // sensor tasks -> alert task
+// Latest state of the whole system. Several fields must stay consistent
+// with each other, so they are always read and written together.
+struct SystemStatus {
+  float    temp;
+  float    vib;
+  int      gas;
+  bool     tempAlarm;
+  bool     gasAlarm;
+  bool     vibAlarm;
+  bool     alarm;
+  uint32_t updatedMs;
+};
+
+QueueHandle_t     readingQueue;   // sensor tasks -> alert task
+SemaphoreHandle_t statusMutex;    // protects `status`
+SystemStatus      status = { NAN, 0, 0, false, false, false, false, 0 };
+
+TaskHandle_t hTemp = NULL, hVib = NULL, hGas = NULL, hAlert = NULL, hReport = NULL;
 
 OneWire oneWire(PIN_DS18B20);
 DallasTemperature tempSensor(&oneWire);
@@ -67,10 +89,10 @@ uint8_t adxlRead(uint8_t reg) {
 
 bool adxlBegin() {
   Wire.beginTransmission(ADXL_ADDR);
-  if (Wire.endTransmission() != 0) return false;   // nothing answered
-  if (adxlRead(REG_DEVID) != 0xE5) return false;   // wrong chip
-  adxlWrite(REG_DATA_FORMAT, 0x08);                // full resolution, +/-2 g
-  adxlWrite(REG_POWER_CTL, 0x08);                  // measurement mode
+  if (Wire.endTransmission() != 0) return false;
+  if (adxlRead(REG_DEVID) != 0xE5) return false;
+  adxlWrite(REG_DATA_FORMAT, 0x08);
+  adxlWrite(REG_POWER_CTL, 0x08);
   return true;
 }
 
@@ -80,21 +102,20 @@ float adxlMagnitudeG() {
   Wire.endTransmission(false);
   Wire.requestFrom((uint8_t)ADXL_ADDR, (uint8_t)6);
   uint8_t b[6];
-  for (int i = 0; i < 6; i++) b[i] = Wire.read();   // one byte at a time, in a fixed order
-  int16_t x = (int16_t)((b[1] << 8) | b[0]);        // high byte shifted up, OR low byte
+  for (int i = 0; i < 6; i++) b[i] = Wire.read();
+  int16_t x = (int16_t)((b[1] << 8) | b[0]);
   int16_t y = (int16_t)((b[3] << 8) | b[2]);
   int16_t z = (int16_t)((b[5] << 8) | b[4]);
   float gx = x * ADXL_LSB_G, gy = y * ADXL_LSB_G, gz = z * ADXL_LSB_G;
   return sqrtf(gx * gx + gy * gy + gz * gz);
 }
 
-// Peak deviation from the resting value over ~200 ms
 float vibrationG() {
   float peak = 0;
   for (int i = 0; i < 50; i++) {
     float dev = fabsf(adxlMagnitudeG() - adxlBaseline);
     if (dev > peak) peak = dev;
-    vTaskDelay(pdMS_TO_TICKS(4));   // yields the CPU to other tasks
+    vTaskDelay(pdMS_TO_TICKS(4));
   }
   return peak;
 }
@@ -110,13 +131,13 @@ int readGas() {
 
 void sendReading(SensorId id, float value) {
   Reading r = { id, value };
-  xQueueSend(readingQueue, &r, 0);   // 0 = do not wait; drop if the queue is full
+  xQueueSend(readingQueue, &r, 0);
 }
 
 // ---------- Sensor tasks ----------
 void tempTask(void *pv) {
   for (;;) {
-    tempSensor.requestTemperatures();               // blocks ~750 ms, only THIS task waits
+    tempSensor.requestTemperatures();
     sendReading(SENSOR_TEMP, tempSensor.getTempCByIndex(0));
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
@@ -136,14 +157,12 @@ void gasTask(void *pv) {
   }
 }
 
-// ---------- Alert task: the only task that touches buzzer, LED and Serial ----------
+// ---------- Alert task: decides alarms, drives buzzer and LED, publishes status ----------
 void alertTask(void *pv) {
   float temp = NAN, vib = 0, gas = 0;
-  uint32_t lastPrint = 0;
   Reading r;
 
   for (;;) {
-    // Sleep until a reading arrives (or 200 ms pass). No CPU is used while waiting.
     if (xQueueReceive(readingQueue, &r, pdMS_TO_TICKS(200)) == pdTRUE) {
       if (r.id == SENSOR_TEMP) temp = r.value;
       if (r.id == SENSOR_VIB)  vib  = r.value;
@@ -151,7 +170,7 @@ void alertTask(void *pv) {
     }
 
     bool warm      = millis() > MQ5_WARMUP_MS;
-    bool tempValid = !isnan(temp) && temp > -126.0f;       // -127 = sensor missing
+    bool tempValid = !isnan(temp) && temp > -126.0f;
     bool tempAlarm = tempValid && temp > TEMP_LIMIT_C;
     bool gasAlarm  = warm && gas > GAS_LIMIT_ADC;
     bool vibAlarm  = adxlOk && vib > VIBRATION_LIMIT_G;
@@ -160,13 +179,44 @@ void alertTask(void *pv) {
     digitalWrite(PIN_LED, alarm);
     digitalWrite(PIN_BUZZER, alarm);
 
-    if (millis() - lastPrint >= 1000) {
-      lastPrint = millis();
-      Serial.printf("T=%.2fC  vib=%.3fg  gas=%d%s  | %s%s%s\n",
-                    temp, vib, (int)gas, warm ? "" : " (warming)",
-                    tempAlarm ? "[TEMP] " : "", gasAlarm ? "[GAS] " : "",
-                    vibAlarm ? "[VIB]" : "");
+    // Build the whole snapshot first, OUTSIDE the lock ...
+    SystemStatus s = { temp, vib, (int)gas, tempAlarm, gasAlarm, vibAlarm, alarm, millis() };
+
+    // ... then hold the mutex only for the quick copy.
+    xSemaphoreTake(statusMutex, portMAX_DELAY);
+    status = s;
+    xSemaphoreGive(statusMutex);
+  }
+}
+
+// ---------- Report task: reads the latest status once per second ----------
+void reportTask(void *pv) {
+  int cycles = 0;
+
+  for (;;) {
+    SystemStatus s;
+
+    xSemaphoreTake(statusMutex, portMAX_DELAY);
+    s = status;                       // copy under the lock
+    xSemaphoreGive(statusMutex);      // release BEFORE the slow Serial print
+
+    bool warm = millis() > MQ5_WARMUP_MS;
+    Serial.printf("T=%.2fC  vib=%.3fg  gas=%d%s  | %s%s%s\n",
+                  s.temp, s.vib, s.gas, warm ? "" : " (warming)",
+                  s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
+                  s.vibAlarm ? "[VIB]" : "");
+
+    // Every 10 s, show how much stack each task still has free (bytes on ESP32).
+    if (++cycles % 10 == 0) {
+      Serial.printf("stack free: temp=%u vib=%u gas=%u alert=%u report=%u\n",
+                    (unsigned)uxTaskGetStackHighWaterMark(hTemp),
+                    hVib ? (unsigned)uxTaskGetStackHighWaterMark(hVib) : 0u,
+                    (unsigned)uxTaskGetStackHighWaterMark(hGas),
+                    (unsigned)uxTaskGetStackHighWaterMark(hAlert),
+                    (unsigned)uxTaskGetStackHighWaterMark(NULL));
     }
+
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
 
@@ -179,7 +229,7 @@ void setup() {
   Wire.begin();
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v2 (FreeRTOS) ==");
+  Serial.println("\n== Safety Monitor v3 (FreeRTOS + mutex) ==");
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
 
   adxlOk = adxlBegin();
@@ -192,17 +242,21 @@ void setup() {
     Serial.println("ADXL345 not connected - vibration check disabled");
   }
 
-  // Queue holding up to 16 readings
   readingQueue = xQueueCreate(16, sizeof(Reading));
+  statusMutex  = xSemaphoreCreateMutex();
 
-  // xTaskCreate(function, name, stack bytes, parameter, priority, handle)
-  xTaskCreate(tempTask,  "temp",  4096, NULL, 1, NULL);
-  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 1, NULL);
-  xTaskCreate(gasTask,   "gas",   4096, NULL, 1, NULL);
-  xTaskCreate(alertTask, "alert", 4096, NULL, 2, NULL);   // higher priority: reacts first
+  if (readingQueue == NULL || statusMutex == NULL) {
+    Serial.println("Out of memory creating queue or mutex - halting");
+    while (true) delay(1000);
+  }
+
+  xTaskCreate(tempTask,   "temp",   4096, NULL, 1, &hTemp);
+  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 1, &hVib);
+  xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
+  xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
+  xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
 }
 
 void loop() {
-  // Everything now runs in tasks, so the Arduino loop has nothing to do.
   vTaskDelay(pdMS_TO_TICKS(1000));
 }
