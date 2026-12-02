@@ -1,16 +1,21 @@
-// Factory-floor safety monitor - v3 (FreeRTOS + mutex)
+// Factory-floor safety monitor - v4 step 2 (timer-driven vibration sampling)
 //
-//   tempTask  --\
-//   vibTask   ---+--> readingQueue --> alertTask --> buzzer, LED
-//   gasTask   --/                          |
-//                                          v  (writes, under mutex)
-//                                   shared "status"
-//                                          |  (reads, under mutex)
-//                                          v
-//                                     reportTask --> Serial
+//   hardware timer (400 Hz) --> ISR --taps--> vibTask
+//
+//   tempTask  --+
+//   vibTask   --+--> readingQueue --> alertTask --> buzzer, LED
+//   gasTask   --+                         |
+//                                         v  (writes, under mutex)
+//                                  shared "status"
+//                                         |  (reads, under mutex)
+//                                         v
+//                                    reportTask --> Serial
 //
 // reportTask stands in for the Wi-Fi/MQTT task we will add later:
 // any task that only needs the LATEST state reads the shared status.
+//
+// Lines marked  // [S1]  were added in v4 step 1.
+// Lines marked  // [S2]  were added in v4 step 2.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -27,10 +32,15 @@
 // ---------- ADXL345 registers ----------
 #define ADXL_ADDR        0x53
 #define REG_DEVID        0x00
+#define REG_BW_RATE      0x2C   // [S2] "how many times per second to measure"
 #define REG_POWER_CTL    0x2D
 #define REG_DATA_FORMAT  0x31
 #define REG_DATAX0       0x32
 #define ADXL_LSB_G       0.0039f
+
+// ---------- Vibration sampling ----------
+#define SAMPLE_PERIOD_US  2500  // [S1] 2500 us per beat = 400 beats per second
+#define SEND_EVERY_N      100   // [S2] send one vibration value per 100 reads (4 per second)
 
 // ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
@@ -71,6 +81,23 @@ DallasTemperature tempSensor(&oneWire);
 bool  adxlOk = false;
 float adxlBaseline = 1.0f;
 
+// ---------- Timer + counters ----------
+// Single-writer rule: each counter is written by ONE place only, read by others.
+hw_timer_t       *vibTimer  = NULL;   // [S1] handle to the hardware timer
+volatile uint32_t isrCount  = 0;      // [S1] beats      - written only by the ISR
+volatile uint32_t vibReads  = 0;      // [S2] reads done - written only by vibTask
+volatile uint32_t vibMissed = 0;      // [S2] beats missed - written only by vibTask
+
+// ---------- Timer ISR: runs 400 times per second, must be tiny ----------
+// Must be ABOVE setup() (setup uses its name) and BELOW hVib (it uses hVib).
+void IRAM_ATTR onVibTimer() {
+  isrCount = isrCount + 1;                 // [S1] count the beat
+
+  BaseType_t woken = pdFALSE;              // [S2] "did I wake a more important task?" - starts as no
+  vTaskNotifyGiveFromISR(hVib, &woken);    // [S2] tap vibTask (FromISR version: never waits)
+  portYIELD_FROM_ISR(woken);               // [S2] if yes, switch to vibTask as soon as ISR ends
+}
+
 // ---------- ADXL345 helpers (raw I2C register access) ----------
 void adxlWrite(uint8_t reg, uint8_t val) {
   Wire.beginTransmission(ADXL_ADDR);
@@ -92,7 +119,8 @@ bool adxlBegin() {
   if (Wire.endTransmission() != 0) return false;
   if (adxlRead(REG_DEVID) != 0xE5) return false;
   adxlWrite(REG_DATA_FORMAT, 0x08);
-  adxlWrite(REG_POWER_CTL, 0x08);
+  adxlWrite(REG_BW_RATE, 0x0C);            // [S2] 0x0C = measure 400 times per second
+  adxlWrite(REG_POWER_CTL, 0x08);          // start measuring (keep this LAST)
   return true;
 }
 
@@ -110,15 +138,8 @@ float adxlMagnitudeG() {
   return sqrtf(gx * gx + gy * gy + gz * gz);
 }
 
-float vibrationG() {
-  float peak = 0;
-  for (int i = 0; i < 50; i++) {
-    float dev = fabsf(adxlMagnitudeG() - adxlBaseline);
-    if (dev > peak) peak = dev;
-    vTaskDelay(pdMS_TO_TICKS(4));
-  }
-  return peak;
-}
+// [S2] vibrationG() was REMOVED: it did its own 50 reads with vTaskDelay(4),
+//      which is exactly the uneven timing the hardware timer now replaces.
 
 int readGas() {
   long sum = 0;
@@ -143,10 +164,32 @@ void tempTask(void *pv) {
   }
 }
 
+// [S2] vibTask is now woken by the timer: one read per beat, 400 reads per second.
 void vibTask(void *pv) {
+  uint32_t n    = 0;     // reads since start - declared BEFORE the loop so it keeps counting
+  float    peak = 0;     // biggest deviation from baseline in the current group of 100
+
   for (;;) {
-    sendReading(SENSOR_VIB, vibrationG());
-    vTaskDelay(pdMS_TO_TICKS(100));
+    // 1. Sleep until the ISR taps us. Returns how many taps were waiting (normally 1).
+    uint32_t taps = ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    // 2. More than 1 tap means beats went by while we were busy.
+    vibMissed = vibMissed + (taps - 1);
+
+    // 3. ONE read per beat (about 0.2 ms at 400 kHz I2C).
+    float dev = fabsf(adxlMagnitudeG() - adxlBaseline);
+    if (dev > peak) peak = dev;
+
+    // 4. Count it.
+    vibReads = vibReads + 1;
+
+    // 5. Every 100th read: send the peak of those 100 reads, then start a new group.
+    n = n + 1;
+    if (n % SEND_EVERY_N == 0) {
+      sendReading(SENSOR_VIB, peak);
+      peak = 0;
+    }
+    // No vTaskDelay here: the timer decides when we run.
   }
 }
 
@@ -191,7 +234,9 @@ void alertTask(void *pv) {
 
 // ---------- Report task: reads the latest status once per second ----------
 void reportTask(void *pv) {
-  int cycles = 0;
+  int      cycles    = 0;
+  uint32_t lastCount = 0;   // [S1] isrCount at the previous print
+  uint32_t lastReads = 0;   // [S2] vibReads at the previous print
 
   for (;;) {
     SystemStatus s;
@@ -205,6 +250,16 @@ void reportTask(void *pv) {
                   s.temp, s.vib, s.gas, warm ? "" : " (warming)",
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
                   s.vibAlarm ? "[VIB]" : "");
+
+    // [S1]+[S2] Take ONE snapshot of each counter, print the change since last second.
+    uint32_t now      = isrCount;
+    uint32_t nowReads = vibReads;
+    Serial.printf("ISR rate: %lu /s   reads: %lu /s   missed: %lu\n",
+                  (unsigned long)(now - lastCount),
+                  (unsigned long)(nowReads - lastReads),
+                  (unsigned long)vibMissed);
+    lastCount = now;
+    lastReads = nowReads;
 
     // Every 10 s, show how much stack each task still has free (bytes on ESP32).
     if (++cycles % 10 == 0) {
@@ -227,9 +282,12 @@ void setup() {
   analogReadResolution(12);
 
   Wire.begin();
+  Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v3 (FreeRTOS + mutex) ==");
+  Serial.println("\n== Safety Monitor v4 step 2 (timer-driven vibration) ==");
+  Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
+                ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
 
   adxlOk = adxlBegin();
@@ -251,10 +309,22 @@ void setup() {
   }
 
   xTaskCreate(tempTask,   "temp",   4096, NULL, 1, &hTemp);
-  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 1, &hVib);
+  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 3, &hVib);   // [S2] priority 1 -> 3
   xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
   xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
   xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
+
+  // [S1] Start the timer LAST: the ISR uses hVib, so vibTask must already exist.
+  // [S2] And only if the ADXL345 works - otherwise hVib is NULL and the ISR would crash.
+  if (adxlOk && hVib != NULL) {
+    vibTimer = timerBegin(1000000);                  // 1 MHz -> 1 tick = 1 us
+    if (vibTimer == NULL) {
+      Serial.println("Timer start failed - vibration sampling disabled");
+    } else {
+      timerAttachInterrupt(vibTimer, &onVibTimer);   // run onVibTimer when the alarm fires
+      timerAlarm(vibTimer, SAMPLE_PERIOD_US, true, 0); // every 2500 ticks, repeat, forever
+    }
+  }
 }
 
 void loop() {
