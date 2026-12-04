@@ -1,6 +1,6 @@
-// Factory-floor safety monitor - v4 step 2 (timer-driven vibration sampling)
+// Factory-floor safety monitor - v4 step 3 (256-sample buffer + RMS)
 //
-//   hardware timer (400 Hz) --> ISR --taps--> vibTask
+//   hardware timer (400 Hz) --> ISR --taps--> vibTask --> buffer --> RMS
 //
 //   tempTask  --+
 //   vibTask   --+--> readingQueue --> alertTask --> buzzer, LED
@@ -16,6 +16,7 @@
 //
 // Lines marked  // [S1]  were added in v4 step 1.
 // Lines marked  // [S2]  were added in v4 step 2.
+// Lines marked  // [S3]  were added in v4 step 3.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -41,6 +42,7 @@
 // ---------- Vibration sampling ----------
 #define SAMPLE_PERIOD_US  2500  // [S1] 2500 us per beat = 400 beats per second
 #define SEND_EVERY_N      100   // [S2] send one vibration value per 100 reads (4 per second)
+#define RMS_N             256   // [S3] samples per RMS window (256 / 400 = 0.64 s)
 
 // ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
@@ -82,11 +84,18 @@ bool  adxlOk = false;
 float adxlBaseline = 1.0f;
 
 // ---------- Timer + counters ----------
-// Single-writer rule: each counter is written by ONE place only, read by others.
+// Single-writer rule: each variable is written by ONE place only, read by others.
 hw_timer_t       *vibTimer  = NULL;   // [S1] handle to the hardware timer
-volatile uint32_t isrCount  = 0;      // [S1] beats      - written only by the ISR
-volatile uint32_t vibReads  = 0;      // [S2] reads done - written only by vibTask
+volatile uint32_t isrCount  = 0;      // [S1] beats        - written only by the ISR
+volatile uint32_t vibReads  = 0;      // [S2] reads done   - written only by vibTask
 volatile uint32_t vibMissed = 0;      // [S2] beats missed - written only by vibTask
+
+// ---------- RMS buffers ----------
+// [S3] GLOBAL, not inside vibTask: 3 x 256 x 4 bytes = 3 KB would overflow vibTask's stack.
+float bufX[RMS_N];
+float bufY[RMS_N];
+float bufZ[RMS_N];
+volatile float vibRms = 0;            // [S3] latest RMS in g - written only by vibTask
 
 // ---------- Timer ISR: runs 400 times per second, must be tiny ----------
 // Must be ABOVE setup() (setup uses its name) and BELOW hVib (it uses hVib).
@@ -124,6 +133,7 @@ bool adxlBegin() {
   return true;
 }
 
+// Still used by setup() to measure the baseline at boot.
 float adxlMagnitudeG() {
   Wire.beginTransmission(ADXL_ADDR);
   Wire.write(REG_DATAX0);
@@ -136,6 +146,42 @@ float adxlMagnitudeG() {
   int16_t z = (int16_t)((b[5] << 8) | b[4]);
   float gx = x * ADXL_LSB_G, gy = y * ADXL_LSB_G, gz = z * ADXL_LSB_G;
   return sqrtf(gx * gx + gy * gy + gz * gz);
+}
+
+// [S3] ONE reading, three answers. A function can only `return` one value,
+//      so the caller passes the ADDRESSES of 3 variables and we fill them in.
+void adxlReadXYZ(float *gx, float *gy, float *gz) {
+  Wire.beginTransmission(ADXL_ADDR);       // [S3 fix] start talking to the ADXL345
+  Wire.write(REG_DATAX0);                  // "start reading from register 0x32"
+  Wire.endTransmission(false);
+  Wire.requestFrom((uint8_t)ADXL_ADDR, (uint8_t)6);
+  uint8_t b[6];
+  for (int i = 0; i < 6; i++) b[i] = Wire.read();
+  int16_t x = (int16_t)((b[1] << 8) | b[0]);
+  int16_t y = (int16_t)((b[3] << 8) | b[2]);
+  int16_t z = (int16_t)((b[5] << 8) | b[4]);
+  *gx = x * ADXL_LSB_G;                    // * = "put the value at that address"
+  *gy = y * ADXL_LSB_G;
+  *gz = z * ADXL_LSB_G;
+}
+
+// [S3] RMS of ONE axis, with the DC part (gravity + sensor offset) removed.
+//      buf is a pointer to the first number of the array - nothing is copied.
+float axisRms(const float *buf, int n) {
+  // 1. mean = the "resting value" (gravity on this axis)
+  float sum = 0;
+  for (int i = 0; i < n; i++) sum = sum + buf[i];
+  float mean = sum / n;
+
+  // 2. average of the squares, after removing the mean
+  float sq = 0;
+  for (int i = 0; i < n; i++) {
+    float ac = buf[i] - mean;              // only the shaking part
+    sq = sq + ac * ac;                     // square: + and - both count
+  }
+
+  // 3. square root brings the units back to g
+  return sqrtf(sq / n);
 }
 
 // [S2] vibrationG() was REMOVED: it did its own 50 reads with vTaskDelay(4),
@@ -164,10 +210,11 @@ void tempTask(void *pv) {
   }
 }
 
-// [S2] vibTask is now woken by the timer: one read per beat, 400 reads per second.
+// [S2] vibTask is woken by the timer: one read per beat, 400 reads per second.
 void vibTask(void *pv) {
-  uint32_t n    = 0;     // reads since start - declared BEFORE the loop so it keeps counting
+  uint32_t n    = 0;     // reads since start - BEFORE the loop so it keeps counting
   float    peak = 0;     // biggest deviation from baseline in the current group of 100
+  uint32_t idx  = 0;     // [S3] next buffer slot to fill (0..255)
 
   for (;;) {
     // 1. Sleep until the ISR taps us. Returns how many taps were waiting (normally 1).
@@ -176,14 +223,34 @@ void vibTask(void *pv) {
     // 2. More than 1 tap means beats went by while we were busy.
     vibMissed = vibMissed + (taps - 1);
 
-    // 3. ONE read per beat (about 0.2 ms at 400 kHz I2C).
-    float dev = fabsf(adxlMagnitudeG() - adxlBaseline);
+    // 3. [S3] ONE read per beat, X, Y and Z separately.
+    float gx, gy, gz;
+    adxlReadXYZ(&gx, &gy, &gz);
+
+    // 4. [S3] Store it in the next slot.
+    bufX[idx] = gx;
+    bufY[idx] = gy;
+    bufZ[idx] = gz;
+    idx = idx + 1;
+
+    // 5. [S3] Buffer full (every 256 beats = 0.64 s): compute RMS, start again.
+    if (idx == RMS_N) {
+      float rx = axisRms(bufX, RMS_N);
+      float ry = axisRms(bufY, RMS_N);
+      float rz = axisRms(bufZ, RMS_N);
+      vibRms = sqrtf(rx * rx + ry * ry + rz * rz);   // combine the 3 axes
+      idx = 0;                                       // without this: buffer overflow!
+    }
+
+    // 6. Peak (still used by the alarm until step 4) - from the SAME reading.
+    float mag = sqrtf(gx * gx + gy * gy + gz * gz);
+    float dev = fabsf(mag - adxlBaseline);
     if (dev > peak) peak = dev;
 
-    // 4. Count it.
+    // 7. Count it.
     vibReads = vibReads + 1;
 
-    // 5. Every 100th read: send the peak of those 100 reads, then start a new group.
+    // 8. Every 100th read: send the peak of those 100 reads, then start a new group.
     n = n + 1;
     if (n % SEND_EVERY_N == 0) {
       sendReading(SENSOR_VIB, peak);
@@ -251,13 +318,14 @@ void reportTask(void *pv) {
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
                   s.vibAlarm ? "[VIB]" : "");
 
-    // [S1]+[S2] Take ONE snapshot of each counter, print the change since last second.
+    // [S1]+[S2]+[S3] ONE snapshot of each counter; 4 blanks (%) -> 4 values, same order.
     uint32_t now      = isrCount;
     uint32_t nowReads = vibReads;
-    Serial.printf("ISR rate: %lu /s   reads: %lu /s   missed: %lu\n",
-                  (unsigned long)(now - lastCount),
-                  (unsigned long)(nowReads - lastReads),
-                  (unsigned long)vibMissed);
+    Serial.printf("ISR rate: %lu /s   reads: %lu /s   missed: %lu   rms: %.4f g\n",
+                  (unsigned long)(now - lastCount),          // -> 1st %lu
+                  (unsigned long)(nowReads - lastReads),     // -> 2nd %lu
+                  (unsigned long)vibMissed,                  // -> 3rd %lu
+                  (float)vibRms);                            // -> %.4f   [S3]
     lastCount = now;
     lastReads = nowReads;
 
@@ -285,7 +353,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v4 step 2 (timer-driven vibration) ==");
+  Serial.println("\n== Safety Monitor v4 step 3 (buffer + RMS) ==");
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
