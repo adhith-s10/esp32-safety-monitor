@@ -1,4 +1,4 @@
-// Factory-floor safety monitor - v4 step 3 (256-sample buffer + RMS)
+// Factory-floor safety monitor - v4 step 4 (RMS alarm with debounce)
 //
 //   hardware timer (400 Hz) --> ISR --taps--> vibTask --> buffer --> RMS
 //
@@ -11,12 +11,7 @@
 //                                         v
 //                                    reportTask --> Serial
 //
-// reportTask stands in for the Wi-Fi/MQTT task we will add later:
-// any task that only needs the LATEST state reads the shared status.
-//
-// Lines marked  // [S1]  were added in v4 step 1.
-// Lines marked  // [S2]  were added in v4 step 2.
-// Lines marked  // [S3]  were added in v4 step 3.
+// Lines marked [S1]..[S4] were added in v4 steps 1..4.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -41,14 +36,16 @@
 
 // ---------- Vibration sampling ----------
 #define SAMPLE_PERIOD_US  2500  // [S1] 2500 us per beat = 400 beats per second
-#define SEND_EVERY_N      100   // [S2] send one vibration value per 100 reads (4 per second)
 #define RMS_N             256   // [S3] samples per RMS window (256 / 400 = 0.64 s)
 
 // ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
 const int      GAS_LIMIT_ADC     = 1600;
-const float    VIBRATION_LIMIT_G = 0.3f;
 const uint32_t MQ5_WARMUP_MS     = 30000;
+// [S4] Vibration alarm now uses RMS, not peak. Set this BETWEEN your measured
+//      "board still" rms and "continuous shaking" rms (see the Serial rms: value).
+const float    VIBRATION_LIMIT_G_RMS = 0.05f;
+const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
 
 // ---------- Shared objects ----------
 enum SensorId : uint8_t { SENSOR_TEMP, SENSOR_VIB, SENSOR_GAS };
@@ -212,8 +209,6 @@ void tempTask(void *pv) {
 
 // [S2] vibTask is woken by the timer: one read per beat, 400 reads per second.
 void vibTask(void *pv) {
-  uint32_t n    = 0;     // reads since start - BEFORE the loop so it keeps counting
-  float    peak = 0;     // biggest deviation from baseline in the current group of 100
   uint32_t idx  = 0;     // [S3] next buffer slot to fill (0..255)
 
   for (;;) {
@@ -226,6 +221,7 @@ void vibTask(void *pv) {
     // 3. [S3] ONE read per beat, X, Y and Z separately.
     float gx, gy, gz;
     adxlReadXYZ(&gx, &gy, &gz);
+    vibReads = vibReads + 1;               // [S4 fix] put back - was deleted with the peak code
 
     // 4. [S3] Store it in the next slot.
     bufX[idx] = gx;
@@ -238,25 +234,11 @@ void vibTask(void *pv) {
       float rx = axisRms(bufX, RMS_N);
       float ry = axisRms(bufY, RMS_N);
       float rz = axisRms(bufZ, RMS_N);
-      vibRms = sqrtf(rx * rx + ry * ry + rz * rz);   // combine the 3 axes
+      float total = sqrtf(rx * rx + ry * ry + rz * rz);   // combine the 3 axes
+      vibRms = total;                                // for the report print
+      sendReading(SENSOR_VIB, total);                // [S4] the alarm now gets RMS, once per window
       idx = 0;                                       // without this: buffer overflow!
     }
-
-    // 6. Peak (still used by the alarm until step 4) - from the SAME reading.
-    float mag = sqrtf(gx * gx + gy * gy + gz * gz);
-    float dev = fabsf(mag - adxlBaseline);
-    if (dev > peak) peak = dev;
-
-    // 7. Count it.
-    vibReads = vibReads + 1;
-
-    // 8. Every 100th read: send the peak of those 100 reads, then start a new group.
-    n = n + 1;
-    if (n % SEND_EVERY_N == 0) {
-      sendReading(SENSOR_VIB, peak);
-      peak = 0;
-    }
-    // No vTaskDelay here: the timer decides when we run.
   }
 }
 
@@ -271,19 +253,31 @@ void gasTask(void *pv) {
 void alertTask(void *pv) {
   float temp = NAN, vib = 0, gas = 0;
   Reading r;
+  uint8_t vibHigh = 0;     // [S4] RMS windows IN A ROW above the limit (before the loop!)
 
   for (;;) {
     if (xQueueReceive(readingQueue, &r, pdMS_TO_TICKS(200)) == pdTRUE) {
       if (r.id == SENSOR_TEMP) temp = r.value;
-      if (r.id == SENSOR_VIB)  vib  = r.value;
       if (r.id == SENSOR_GAS)  gas  = r.value;
+
+      // [S4] Count ONLY when a vibration message arrives (once per window),
+      //      not on every loop turn - temp, gas and timeouts also run this loop.
+      if (r.id == SENSOR_VIB) {
+        vib = r.value;
+        if (vib > VIBRATION_LIMIT_G_RMS) {
+          // saturate at 3: a uint8_t would wrap 255 -> 0 and switch the alarm OFF mid-fault
+          if (vibHigh < VIB_DEBOUNCE_N) vibHigh = vibHigh + 1;
+        } else {
+          vibHigh = 0;                       // the "in a row" is broken
+        }
+      }
     }
 
     bool warm      = millis() > MQ5_WARMUP_MS;
     bool tempValid = !isnan(temp) && temp > -126.0f;
     bool tempAlarm = tempValid && temp > TEMP_LIMIT_C;
     bool gasAlarm  = warm && gas > GAS_LIMIT_ADC;
-    bool vibAlarm  = adxlOk && vib > VIBRATION_LIMIT_G;
+    bool vibAlarm  = adxlOk && vibHigh >= VIB_DEBOUNCE_N;   // [S4] debounced
     bool alarm     = tempAlarm || gasAlarm || vibAlarm;
 
     digitalWrite(PIN_LED, alarm);
@@ -313,7 +307,7 @@ void reportTask(void *pv) {
     xSemaphoreGive(statusMutex);      // release BEFORE the slow Serial print
 
     bool warm = millis() > MQ5_WARMUP_MS;
-    Serial.printf("T=%.2fC  vib=%.3fg  gas=%d%s  | %s%s%s\n",
+    Serial.printf("T=%.2fC  vibRMS=%.4fg  gas=%d%s  | %s%s%s\n",
                   s.temp, s.vib, s.gas, warm ? "" : " (warming)",
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
                   s.vibAlarm ? "[VIB]" : "");
@@ -353,7 +347,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v4 step 3 (buffer + RMS) ==");
+  Serial.println("\n== Safety Monitor v4 step 4 (RMS alarm + debounce) ==");
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
