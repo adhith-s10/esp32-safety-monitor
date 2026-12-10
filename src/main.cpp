@@ -1,6 +1,6 @@
-// Factory-floor safety monitor - v5 step 1 (Wi-Fi Access Point)
+// Factory-floor safety monitor - v5 step 2 (web page)
 //
-//   hardware timer (400 Hz) --> ISR --taps--> vibTask --> buffer --> RMS
+//   hardware timer (400 Hz) --> ISR --taps--> vibTask (core 1) --> buffer --> RMS
 //
 //   tempTask  --+
 //   vibTask   --+--> readingQueue --> alertTask --> buzzer, LED
@@ -8,19 +8,18 @@
 //                                         v  (writes, under mutex)
 //                                  shared "status"
 //                                         |  (reads, under mutex)
-//                                         v
-//                                    reportTask --> Serial
+//                          +--------------+--------------+
+//                          v                             v
+//                     reportTask --> Serial         webTask --> phone (http://192.168.4.1)
 //
-//   ESP32 runs its own Wi-Fi network (Access Point), phone connects to 192.168.4.1
-//
-// Lines marked [S1]..[S4] were added in v4 steps 1..4.
-// Lines marked [W1] were added in v5 step 1.
+// Lines marked [S1]..[S4] were added in v4, [W1] in v5 step 1, [W2] in v5 step 2.
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
-#include <WiFi.h>                 // [W1] built into the ESP32 core, no lib_deps needed
+#include <WiFi.h>                    // [W1]
+#include <WebServer.h>               // [W2] built into the ESP32 core, no lib_deps needed
 
 // ---------- Pins ----------
 #define PIN_DS18B20   4
@@ -80,7 +79,7 @@ QueueHandle_t     readingQueue;   // sensor tasks -> alert task
 SemaphoreHandle_t statusMutex;    // protects `status`
 SystemStatus      status = { NAN, 0, 0, false, false, false, false, 0 };
 
-TaskHandle_t hTemp = NULL, hVib = NULL, hGas = NULL, hAlert = NULL, hReport = NULL;
+TaskHandle_t hTemp = NULL, hVib = NULL, hGas = NULL, hAlert = NULL, hReport = NULL, hWeb = NULL;   // [W2] hWeb
 
 OneWire oneWire(PIN_DS18B20);
 DallasTemperature tempSensor(&oneWire);
@@ -100,7 +99,12 @@ volatile uint32_t vibMissed = 0;      // [S2] beats missed - written only by vib
 float bufX[RMS_N];
 float bufY[RMS_N];
 float bufZ[RMS_N];
-volatile float vibRms = 0;            // [S3] latest RMS in g - written only by vibTask
+volatile float vibRms = 0;          // [S3] latest RMS in g - written only by vibTask
+
+// ---------- Web server ----------
+WebServer server(80);             // [W2] 80 = the standard port for web pages
+char webPage[1024];               // [W2] GLOBAL: page text kept off webTask's stack
+                                  //      written only by webTask (single-writer rule)
 
 // ---------- Timer ISR: runs 400 times per second, must be tiny ----------
 // Must be ABOVE setup() (setup uses its name) and BELOW hVib (it uses hVib).
@@ -330,15 +334,56 @@ void reportTask(void *pv) {
 
     // Every 10 s, show how much stack each task still has free (bytes on ESP32).
     if (++cycles % 10 == 0) {
-      Serial.printf("stack free: temp=%u vib=%u gas=%u alert=%u report=%u\n",
+      Serial.printf("stack free: temp=%u vib=%u gas=%u alert=%u report=%u web=%u\n",   // [W2 fix] 6 %u -> 6 values
                     (unsigned)uxTaskGetStackHighWaterMark(hTemp),
                     hVib ? (unsigned)uxTaskGetStackHighWaterMark(hVib) : 0u,
                     (unsigned)uxTaskGetStackHighWaterMark(hGas),
                     (unsigned)uxTaskGetStackHighWaterMark(hAlert),
-                    (unsigned)uxTaskGetStackHighWaterMark(NULL));
+                    (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                    hWeb ? (unsigned)uxTaskGetStackHighWaterMark(hWeb) : 0u);   // [W2]
     }
 
     vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+// ---------- Web: build and send the page ----------
+// [W2] Runs inside webTask, whenever a phone asks for "/".
+void handleRoot() {
+  SystemStatus s;
+  xSemaphoreTake(statusMutex, portMAX_DELAY);   // [W2] copy under the lock ...
+  s = status;
+  xSemaphoreGive(statusMutex);                  // [W2] ... release BEFORE the slow work
+
+  // [W2] 8 blanks (%) -> 8 values, same order
+  snprintf(webPage, sizeof(webPage),
+           "<!DOCTYPE html><html><head>"                                            // [W2 fix] head
+           "<meta name='viewport' content='width=device-width, initial-scale=1'>"   // [W2 fix] meta
+           "<title>Safety Monitor</title></head><body>"                             // [W2 fix] Safety
+           "<h2>Safety Monitor</h2>"
+           "<p><b>%s</b></p>"
+           "<p>Temperature: %.2f C %s</p>"
+           "<p>Gas: %d %s</p>"
+           "<p>Vibration RMS: %.4f g %s</p>"
+           "<p>Uptime: %lu s</p>"
+           "</body></html>",
+           s.alarm ? "ALARM!" : "All OK",                 // -> 1st %s
+           s.temp,  s.tempAlarm ? "[ALARM]" : "",         // -> %.2f, %s
+           s.gas,   s.gasAlarm  ? "[ALARM]" : "",         // -> %d,   %s
+           s.vib,   s.vibAlarm  ? "[ALARM]" : "",         // -> %.4f, %s
+           (unsigned long)(millis() / 1000));             // -> %lu
+
+  server.send(200, "text/html", webPage);       // [W2] 200 = "OK, here's your page"
+}
+
+// [W2] Waits for phones and answers them.
+void webTask(void *pv) {
+  server.on("/", handleRoot);     // [W2] "when someone asks for /, run handleRoot" (no ())
+  server.begin();                 // [W2] start listening on port 80
+
+  for (;;) {
+    server.handleClient();        // [W2] is a phone asking? if yes, answer it now
+    vTaskDelay(pdMS_TO_TICKS(5)); // [W2] give other tasks a turn
   }
 }
 
@@ -352,7 +397,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v5 step 1 (Wi-Fi AP) ==");     // [W1]
+  Serial.println("\n== Safety Monitor v5 step 2 (web page) ==");     // [W2]
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
@@ -387,10 +432,11 @@ void setup() {
   }
 
   xTaskCreate(tempTask,   "temp",   4096, NULL, 1, &hTemp);
-  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 3, &hVib);   // [S2] priority 3
+  if (adxlOk) xTaskCreatePinnedToCore(vibTask, "vib", 4096, NULL, 3, &hVib, 1);   // [W1 fix] core 1, away from Wi-Fi
   xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
   xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
   xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
+  xTaskCreate(webTask,    "web",    6144, NULL, 1, &hWeb);     // [W2] bigger stack: web server uses more
 
   // [S1] Start the timer LAST: the ISR uses hVib, so vibTask must already exist.
   // [S2] And only if the ADXL345 works - otherwise hVib is NULL and the ISR would crash.
