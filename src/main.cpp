@@ -1,4 +1,4 @@
-// Factory-floor safety monitor - v4 step 4 (RMS alarm with debounce)
+// Factory-floor safety monitor - v5 step 1 (Wi-Fi Access Point)
 //
 //   hardware timer (400 Hz) --> ISR --taps--> vibTask --> buffer --> RMS
 //
@@ -11,19 +11,27 @@
 //                                         v
 //                                    reportTask --> Serial
 //
+//   ESP32 runs its own Wi-Fi network (Access Point), phone connects to 192.168.4.1
+//
 // Lines marked [S1]..[S4] were added in v4 steps 1..4.
+// Lines marked [W1] were added in v5 step 1.
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <WiFi.h>                 // [W1] built into the ESP32 core, no lib_deps needed
 
 // ---------- Pins ----------
 #define PIN_DS18B20   4
-#define PIN_MQ5_AO    34
+#define PIN_MQ5_AO    34          // ADC1 pin: still works with Wi-Fi on (ADC2 pins do not)
 #define PIN_BUZZER    25
 #define PIN_LED       2
 // I2C: SDA = 21, SCL = 22
+
+// ---------- Wi-Fi Access Point ----------
+const char *AP_SSID = "safety_monitor";   // [W1] network name your phone will see
+const char *AP_PASS = "safety123";        // [W1] at least 8 characters, or the AP won't start
 
 // ---------- ADXL345 registers ----------
 #define ADXL_ADDR        0x53
@@ -42,7 +50,7 @@
 const float    TEMP_LIMIT_C      = 40.0f;
 const int      GAS_LIMIT_ADC     = 1600;
 const uint32_t MQ5_WARMUP_MS     = 30000;
-// [S4] Vibration alarm now uses RMS, not peak. Set this BETWEEN your measured
+// [S4] Vibration alarm uses RMS. Set this BETWEEN your measured
 //      "board still" rms and "continuous shaking" rms (see the Serial rms: value).
 const float    VIBRATION_LIMIT_G_RMS = 0.05f;
 const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
@@ -181,9 +189,6 @@ float axisRms(const float *buf, int n) {
   return sqrtf(sq / n);
 }
 
-// [S2] vibrationG() was REMOVED: it did its own 50 reads with vTaskDelay(4),
-//      which is exactly the uneven timing the hardware timer now replaces.
-
 int readGas() {
   long sum = 0;
   for (int i = 0; i < 16; i++) {
@@ -209,7 +214,7 @@ void tempTask(void *pv) {
 
 // [S2] vibTask is woken by the timer: one read per beat, 400 reads per second.
 void vibTask(void *pv) {
-  uint32_t idx  = 0;     // [S3] next buffer slot to fill (0..255)
+  uint32_t idx = 0;      // [S3] next buffer slot to fill (0..255)
 
   for (;;) {
     // 1. Sleep until the ISR taps us. Returns how many taps were waiting (normally 1).
@@ -221,7 +226,7 @@ void vibTask(void *pv) {
     // 3. [S3] ONE read per beat, X, Y and Z separately.
     float gx, gy, gz;
     adxlReadXYZ(&gx, &gy, &gz);
-    vibReads = vibReads + 1;               // [S4 fix] put back - was deleted with the peak code
+    vibReads = vibReads + 1;
 
     // 4. [S3] Store it in the next slot.
     bufX[idx] = gx;
@@ -236,7 +241,7 @@ void vibTask(void *pv) {
       float rz = axisRms(bufZ, RMS_N);
       float total = sqrtf(rx * rx + ry * ry + rz * rz);   // combine the 3 axes
       vibRms = total;                                // for the report print
-      sendReading(SENSOR_VIB, total);                // [S4] the alarm now gets RMS, once per window
+      sendReading(SENSOR_VIB, total);                // [S4] the alarm gets RMS, once per window
       idx = 0;                                       // without this: buffer overflow!
     }
   }
@@ -260,8 +265,7 @@ void alertTask(void *pv) {
       if (r.id == SENSOR_TEMP) temp = r.value;
       if (r.id == SENSOR_GAS)  gas  = r.value;
 
-      // [S4] Count ONLY when a vibration message arrives (once per window),
-      //      not on every loop turn - temp, gas and timeouts also run this loop.
+      // [S4] Count ONLY when a vibration message arrives (once per window).
       if (r.id == SENSOR_VIB) {
         vib = r.value;
         if (vib > VIBRATION_LIMIT_G_RMS) {
@@ -312,14 +316,15 @@ void reportTask(void *pv) {
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
                   s.vibAlarm ? "[VIB]" : "");
 
-    // [S1]+[S2]+[S3] ONE snapshot of each counter; 4 blanks (%) -> 4 values, same order.
+    // ONE snapshot of each counter; 5 blanks (%) -> 5 values, same order.
     uint32_t now      = isrCount;
     uint32_t nowReads = vibReads;
-    Serial.printf("ISR rate: %lu /s   reads: %lu /s   missed: %lu   rms: %.4f g\n",
+    Serial.printf("ISR rate: %lu /s   reads: %lu /s   missed: %lu   rms: %.4f g   clients: %d\n",
                   (unsigned long)(now - lastCount),          // -> 1st %lu
                   (unsigned long)(nowReads - lastReads),     // -> 2nd %lu
                   (unsigned long)vibMissed,                  // -> 3rd %lu
-                  (float)vibRms);                            // -> %.4f   [S3]
+                  (float)vibRms,                             // -> %.4f   (note the comma now!)
+                  (int)WiFi.softAPgetStationNum());          // -> %d     [W1] phones connected
     lastCount = now;
     lastReads = nowReads;
 
@@ -347,7 +352,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v4 step 4 (RMS alarm + debounce) ==");
+  Serial.println("\n== Safety Monitor v5 step 1 (Wi-Fi AP) ==");     // [W1]
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
@@ -362,6 +367,17 @@ void setup() {
     Serial.println("ADXL345 not connected - vibration check disabled");
   }
 
+  // [W1] Start Wi-Fi BEFORE the tasks: if it fails we see it at boot, and Wi-Fi
+  //      grabs its memory before our tasks and queue do.
+  //      NO while-loop here: softAP() answers true/false immediately.
+  //      (A "wait until WL_CONNECTED" loop is for STATION mode and never ends in AP mode.)
+  WiFi.mode(WIFI_AP);                                   // [W1] be a router, not a client
+  bool apOk = WiFi.softAP(AP_SSID, AP_PASS);            // [W1] true = network is up
+  Serial.printf("WiFi AP \"%s\" %s  IP: %s\n",          // [W1] 3 blanks (%s) -> 3 values
+                AP_SSID,
+                apOk ? "started" : "FAILED",
+                WiFi.softAPIP().toString().c_str());
+
   readingQueue = xQueueCreate(16, sizeof(Reading));
   statusMutex  = xSemaphoreCreateMutex();
 
@@ -371,7 +387,7 @@ void setup() {
   }
 
   xTaskCreate(tempTask,   "temp",   4096, NULL, 1, &hTemp);
-  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 3, &hVib);   // [S2] priority 1 -> 3
+  if (adxlOk) xTaskCreate(vibTask, "vib", 4096, NULL, 3, &hVib);   // [S2] priority 3
   xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
   xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
   xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
