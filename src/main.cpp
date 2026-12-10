@@ -359,6 +359,7 @@ void handleRoot() {
   snprintf(webPage, sizeof(webPage),
            "<!DOCTYPE html><html><head>"                                            // [W2 fix] head
            "<meta name='viewport' content='width=device-width, initial-scale=1'>"   // [W2 fix] meta
+           "<meta http-equiv='refresh'  content='1'>"
            "<title>Safety Monitor</title></head><body>"                             // [W2 fix] Safety
            "<h2>Safety Monitor</h2>"
            "<p><b>%s</b></p>"
