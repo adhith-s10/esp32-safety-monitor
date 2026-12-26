@@ -1,4 +1,4 @@
-// Factory-floor safety monitor - v5 step 2 (web page)
+// Factory-floor safety monitor - v6 step 1 (live dashboard)
 //
 //   hardware timer (400 Hz) --> ISR --taps--> vibTask (core 1) --> buffer --> RMS
 //
@@ -10,17 +10,20 @@
 //                                         |  (reads, under mutex)
 //                          +--------------+--------------+
 //                          v                             v
-//                     reportTask --> Serial         webTask --> phone (http://192.168.4.1)
+//                     reportTask --> Serial         webTask (core 0) --> phone
+//                                                     "/"     -> dashboard page (sent once)
+//                                                     "/data" -> JSON numbers (every 1 s)
 //
-// Lines marked [S1]..[S4] were added in v4, [W1] in v5 step 1, [W2] in v5 step 2.
+// Lines marked [S1]..[S4] were added in v4, [W1]..[W4] in v5, [D1] in v6 step 1.
 
 #include <Arduino.h>
 #include <Wire.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <WiFi.h>                    // [W1]
-#include <WebServer.h>
-#include <esp_system.h>            // [W2] built into the ESP32 core, no lib_deps needed
+#include <WebServer.h>               // [W2] built into the ESP32 core, no lib_deps needed
+#include <esp_system.h>              // [W4] for esp_reset_reason()
+#include "dashboard.h"               // [D1] the phone page (include/dashboard.h)
 
 // ---------- Pins ----------
 #define PIN_DS18B20   4
@@ -48,13 +51,14 @@ const char *AP_PASS = "safety123";        // [W1] at least 8 characters, or the 
 
 // ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
-const int      GAS_LIMIT_ADC     = 800;
+const int      GAS_LIMIT_ADC     = 1600;
 const uint32_t MQ5_WARMUP_MS     = 30000;
 // [S4] Vibration alarm uses RMS. Set this BETWEEN your measured
 //      "board still" rms and "continuous shaking" rms (see the Serial rms: value).
 const float    VIBRATION_LIMIT_G_RMS = 0.05f;
 const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
-const char     *bootReason =          "unknown";
+const char     *bootReason = "unknown";   // [W4] why the board last started - written once, in setup()
+
 // ---------- Shared objects ----------
 enum SensorId : uint8_t { SENSOR_TEMP, SENSOR_VIB, SENSOR_GAS };
 
@@ -104,7 +108,7 @@ volatile float vibRms = 0;          // [S3] latest RMS in g - written only by vi
 
 // ---------- Web server ----------
 WebServer server(80);             // [W2] 80 = the standard port for web pages
-char webPage[1024];               // [W2] GLOBAL: page text kept off webTask's stack
+char jsonBuf[512];                // [D1] GLOBAL: the numbers sent to the page (~265 chars)
                                   //      written only by webTask (single-writer rule)
 
 // ---------- Timer ISR: runs 400 times per second, must be tiny ----------
@@ -348,44 +352,49 @@ void reportTask(void *pv) {
   }
 }
 
-// ---------- Web: build and send the page ----------
-// [W2] Runs inside webTask, whenever a phone asks for "/".
+// ---------- Web: the dashboard ----------
+// [D1] "/" -> send the whole dashboard page. Happens ONCE per phone, when the page opens.
 void handleRoot() {
+  server.send(200, "text/html", PAGE_HTML);
+}
+
+// [D1] Turn a bool into the JSON words true / false.
+const char *tf(bool b) {
+  return b ? "true" : "false";
+}
+
+// [D1] "/data" -> send ONLY the numbers, as JSON. The page asks for this every second.
+void handleData() {
   SystemStatus s;
-  xSemaphoreTake(statusMutex, portMAX_DELAY);   // [W2] copy under the lock ...
+  xSemaphoreTake(statusMutex, portMAX_DELAY);   // copy under the lock ...
   s = status;
-  xSemaphoreGive(statusMutex);                  // [W2] ... release BEFORE the slow work
+  xSemaphoreGive(statusMutex);                  // ... release BEFORE the slow work
 
-  // [W2] 8 blanks (%) -> 8 values, same order
-  snprintf(webPage, sizeof(webPage),
-           "<!DOCTYPE html><html><head>"                                            // [W2 fix] head
-           "<meta name='viewport' content='width=device-width, initial-scale=1'>"   // [W2 fix] meta
-           "<meta http-equiv='refresh'  content='1'>"
-           "<title>Safety Monitor</title></head><body>"                             // [W2 fix] Safety
-           "<h2>Safety Monitor</h2>"
-           "<p><b>%s</b></p>"
-           "<p>Temperature: %.2f C %s</p>"
-           "<p>Gas: %d %s</p>"
-           "<p>Vibration RMS: %.4f g %s</p>"
-           "<p>Uptime: %lu s</p>"
-           "<p>Last reset: %s</p>"
-           "<p>Missed beats: %lu</p>"
-           "</body></html>",
-           s.alarm ? "ALARM!" : "All OK",                 // -> 1st %s
-           s.temp,  s.tempAlarm ? "[ALARM]" : "",         // -> %.2f, %s
-           s.gas,   s.gasAlarm  ? "[ALARM]" : "",         // -> %d,   %s
-           s.vib,   s.vibAlarm  ? "[ALARM]" : "",
-           (unsigned long)(millis() / 1000),
-           bootReason,
-           (unsigned long)vibMissed);         // -> %.4f, %s
-                        // -> %lu
+  uint32_t now       = millis();
+  bool     warm      = now > MQ5_WARMUP_MS;
+  unsigned long warmLeft = warm ? 0 : (MQ5_WARMUP_MS - now + 999) / 1000;   // seconds, rounded up
+  bool     tempValid = !isnan(s.temp) && s.temp > -126.0f;   // same rule as alertTask
+  // JSON can't contain "nan", so a missing temperature is sent as 0 + tempValid:false.
 
-  server.send(200, "text/html", webPage);       // [W2] 200 = "OK, here's your page"
+  // 18 blanks (%) -> 18 values, same order. R"( ... )" = raw string: the " inside need no \.
+  snprintf(jsonBuf, sizeof(jsonBuf),
+           R"({"temp":%.2f,"tempValid":%s,"tempAlarm":%s,"tempLimit":%.1f,)"
+           R"("gas":%d,"gasAlarm":%s,"gasLimit":%d,"warm":%s,"warmLeft":%lu,)"
+           R"("vib":%.4f,"vibOk":%s,"vibAlarm":%s,"vibLimit":%.3f,)"
+           R"("alarm":%s,"uptime":%lu,"reset":"%s","missed":%lu,"clients":%d})",
+           tempValid ? s.temp : 0.0f, tf(tempValid), tf(s.tempAlarm), TEMP_LIMIT_C,        // line 1: 4
+           s.gas, tf(s.gasAlarm), GAS_LIMIT_ADC, tf(warm), warmLeft,                        // line 2: 5
+           s.vib, tf(adxlOk), tf(s.vibAlarm), VIBRATION_LIMIT_G_RMS,                        // line 3: 4
+           tf(s.alarm), (unsigned long)(now / 1000), bootReason,                            // line 4: 5
+           (unsigned long)vibMissed, (int)WiFi.softAPgetStationNum());
+
+  server.send(200, "application/json", jsonBuf);   // "application/json" = "this is data, not a page"
 }
 
 // [W2] Waits for phones and answers them.
 void webTask(void *pv) {
   server.on("/", handleRoot);     // [W2] "when someone asks for /, run handleRoot" (no ())
+  server.on("/data", handleData); // [D1] "when the page asks for /data, run handleData"
   server.begin();                 // [W2] start listening on port 80
 
   for (;;) {
@@ -394,9 +403,10 @@ void webTask(void *pv) {
   }
 }
 
+// [W4] Turn the chip's reset code into words a human can read.
 const char *resetReasonText() {
   switch (esp_reset_reason()) {
-    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_POWERON:  return "power on";
     case ESP_RST_BROWNOUT: return "BROWNOUT (power too weak)";
     case ESP_RST_PANIC:    return "CRASH (panic)";
     case ESP_RST_INT_WDT:
@@ -404,14 +414,13 @@ const char *resetReasonText() {
     case ESP_RST_WDT:       return "WATCHDOG reset";
     case ESP_RST_SW:        return "software restart";
     case ESP_RST_EXT:       return "external reset";
-
     default:                return "other";
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  bootReason = resetReasonText();
+  bootReason = resetReasonText();                         // [W4] ask ONCE, at boot
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_LED, OUTPUT);
   analogReadResolution(12);
@@ -420,11 +429,11 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v5 step 2 (web page) ==");     // [W2]
+  Serial.println("\n== Safety Monitor v6 step 1 (live dashboard) ==");     // [D1]
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
-  Serial.printf("Last reset: %s\n", bootReason);
+  Serial.printf("Last reset: %s\n", bootReason);          // [W4]
   adxlOk = adxlBegin();
   if (adxlOk) {
     float sum = 0;
@@ -459,7 +468,7 @@ void setup() {
   xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
   xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
   xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
-  xTaskCreate(webTask,    "web",    8192, NULL, 1, &hWeb);     // [W2] bigger stack: web server uses more
+  xTaskCreatePinnedToCore(webTask, "web", 8192, NULL, 1, &hWeb, 0);   // [W4] 8 KB stack (6 KB left only 320 B), core 0 with Wi-Fi
 
   // [S1] Start the timer LAST: the ISR uses hVib, so vibTask must already exist.
   // [S2] And only if the ADXL345 works - otherwise hVib is NULL and the ISR would crash.
