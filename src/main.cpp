@@ -19,7 +19,8 @@
 #include <OneWire.h>
 #include <DallasTemperature.h>
 #include <WiFi.h>                    // [W1]
-#include <WebServer.h>               // [W2] built into the ESP32 core, no lib_deps needed
+#include <WebServer.h>
+#include <esp_system.h>            // [W2] built into the ESP32 core, no lib_deps needed
 
 // ---------- Pins ----------
 #define PIN_DS18B20   4
@@ -47,13 +48,13 @@ const char *AP_PASS = "safety123";        // [W1] at least 8 characters, or the 
 
 // ---------- Thresholds: copy YOUR tuned values ----------
 const float    TEMP_LIMIT_C      = 40.0f;
-const int      GAS_LIMIT_ADC     = 1600;
+const int      GAS_LIMIT_ADC     = 800;
 const uint32_t MQ5_WARMUP_MS     = 30000;
 // [S4] Vibration alarm uses RMS. Set this BETWEEN your measured
 //      "board still" rms and "continuous shaking" rms (see the Serial rms: value).
 const float    VIBRATION_LIMIT_G_RMS = 0.05f;
 const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
-
+const char     *bootReason =          "unknown";
 // ---------- Shared objects ----------
 enum SensorId : uint8_t { SENSOR_TEMP, SENSOR_VIB, SENSOR_GAS };
 
@@ -367,12 +368,17 @@ void handleRoot() {
            "<p>Gas: %d %s</p>"
            "<p>Vibration RMS: %.4f g %s</p>"
            "<p>Uptime: %lu s</p>"
+           "<p>Last reset: %s</p>"
+           "<p>Missed beats: %lu</p>"
            "</body></html>",
            s.alarm ? "ALARM!" : "All OK",                 // -> 1st %s
            s.temp,  s.tempAlarm ? "[ALARM]" : "",         // -> %.2f, %s
            s.gas,   s.gasAlarm  ? "[ALARM]" : "",         // -> %d,   %s
-           s.vib,   s.vibAlarm  ? "[ALARM]" : "",         // -> %.4f, %s
-           (unsigned long)(millis() / 1000));             // -> %lu
+           s.vib,   s.vibAlarm  ? "[ALARM]" : "",
+           (unsigned long)(millis() / 1000),
+           bootReason,
+           (unsigned long)vibMissed);         // -> %.4f, %s
+                        // -> %lu
 
   server.send(200, "text/html", webPage);       // [W2] 200 = "OK, here's your page"
 }
@@ -388,8 +394,24 @@ void webTask(void *pv) {
   }
 }
 
+const char *resetReasonText() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (power too weak)";
+    case ESP_RST_PANIC:    return "CRASH (panic)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "WATCHDOG reset";
+    case ESP_RST_SW:        return "software restart";
+    case ESP_RST_EXT:       return "external reset";
+
+    default:                return "other";
+  }
+}
+
 void setup() {
   Serial.begin(115200);
+  bootReason = resetReasonText();
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_LED, OUTPUT);
   analogReadResolution(12);
@@ -402,7 +424,7 @@ void setup() {
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
-
+  Serial.printf("Last reset: %s\n", bootReason);
   adxlOk = adxlBegin();
   if (adxlOk) {
     float sum = 0;
@@ -437,7 +459,7 @@ void setup() {
   xTaskCreate(gasTask,    "gas",    4096, NULL, 1, &hGas);
   xTaskCreate(alertTask,  "alert",  4096, NULL, 2, &hAlert);
   xTaskCreate(reportTask, "report", 4096, NULL, 1, &hReport);
-  xTaskCreate(webTask,    "web",    6144, NULL, 1, &hWeb);     // [W2] bigger stack: web server uses more
+  xTaskCreate(webTask,    "web",    8192, NULL, 1, &hWeb);     // [W2] bigger stack: web server uses more
 
   // [S1] Start the timer LAST: the ISR uses hVib, so vibTask must already exist.
   // [S2] And only if the ADXL345 works - otherwise hVib is NULL and the ISR would crash.
