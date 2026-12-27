@@ -1,4 +1,4 @@
-// Factory-floor safety monitor - v6 step 1 (live dashboard)
+// Factory-floor safety monitor - v6 step 2a (vibration sensor-fault detection)
 //
 //   hardware timer (400 Hz) --> ISR --taps--> vibTask (core 1) --> buffer --> RMS
 //
@@ -14,7 +14,8 @@
 //                                                     "/"     -> dashboard page (sent once)
 //                                                     "/data" -> JSON numbers (every 1 s)
 //
-// Lines marked [S1]..[S4] were added in v4, [W1]..[W4] in v5, [D1] in v6 step 1.
+// Lines marked [S1]..[S4] were added in v4, [W1]..[W4] in v5, [D1] in v6 step 1,
+// [F1] in v6 step 2a.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -23,7 +24,7 @@
 #include <WiFi.h>                    // [W1]
 #include <WebServer.h>               // [W2] built into the ESP32 core, no lib_deps needed
 #include <esp_system.h>              // [W4] for esp_reset_reason()
-#include "dashboard.h"               // [D1] the phone page (include/dashboard.h)
+#include "dashboard.h"               // [D1] the phone page (keep dashboard.h where it already is)
 
 // ---------- Pins ----------
 #define PIN_DS18B20   4
@@ -57,6 +58,8 @@ const uint32_t MQ5_WARMUP_MS     = 30000;
 //      "board still" rms and "continuous shaking" rms (see the Serial rms: value).
 const float    VIBRATION_LIMIT_G_RMS = 0.05f;
 const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
+const uint8_t  VIB_FAIL_LIMIT        = 5;        // [F1] failed reads in a row = fault
+const float    VIB_MIN_RMS           = 0.001f;   // [F1] below this = sensor frozen (a healthy one reads ~0.0105)
 const char     *bootReason = "unknown";   // [W4] why the board last started - written once, in setup()
 
 // ---------- Shared objects ----------
@@ -77,12 +80,13 @@ struct SystemStatus {
   bool     gasAlarm;
   bool     vibAlarm;
   bool     alarm;
+  bool     vibFault;     // [F1] true = vibration sensor not working (keep it BEFORE updatedMs)
   uint32_t updatedMs;
 };
 
 QueueHandle_t     readingQueue;   // sensor tasks -> alert task
 SemaphoreHandle_t statusMutex;    // protects `status`
-SystemStatus      status = { NAN, 0, 0, false, false, false, false, 0 };
+SystemStatus      status = { NAN, 0, 0, false, false, false, false, false, 0 };   // [F1] five "false" now
 
 TaskHandle_t hTemp = NULL, hVib = NULL, hGas = NULL, hAlert = NULL, hReport = NULL, hWeb = NULL;   // [W2] hWeb
 
@@ -98,6 +102,8 @@ hw_timer_t       *vibTimer  = NULL;   // [S1] handle to the hardware timer
 volatile uint32_t isrCount  = 0;      // [S1] beats        - written only by the ISR
 volatile uint32_t vibReads  = 0;      // [S2] reads done   - written only by vibTask
 volatile uint32_t vibMissed = 0;      // [S2] beats missed - written only by vibTask
+volatile bool     vibSensorBad = false;   // [F1] true = sensor broken/frozen - written only by vibTask
+volatile uint32_t vibErrors    = 0;       // [F1] failed I2C reads - written only by vibTask
 
 // ---------- RMS buffers ----------
 // [S3] GLOBAL, not inside vibTask: 3 x 256 x 4 bytes = 3 KB would overflow vibTask's stack.
@@ -164,11 +170,12 @@ float adxlMagnitudeG() {
 
 // [S3] ONE reading, three answers. A function can only `return` one value,
 //      so the caller passes the ADDRESSES of 3 variables and we fill them in.
-void adxlReadXYZ(float *gx, float *gy, float *gz) {
+bool adxlReadXYZ(float *gx, float *gy, float *gz) {        // [F1] was void: now answers "did it work?"
   Wire.beginTransmission(ADXL_ADDR);       // [S3 fix] start talking to the ADXL345
   Wire.write(REG_DATAX0);                  // "start reading from register 0x32"
   Wire.endTransmission(false);
-  Wire.requestFrom((uint8_t)ADXL_ADDR, (uint8_t)6);
+  int got = Wire.requestFrom((uint8_t)ADXL_ADDR, (uint8_t)6);   // [F1] keep the answer: how many bytes came?
+  if (got != 6) return false;                                   // [F1] failed: stop here
   uint8_t b[6];
   for (int i = 0; i < 6; i++) b[i] = Wire.read();
   int16_t x = (int16_t)((b[1] << 8) | b[0]);
@@ -177,6 +184,7 @@ void adxlReadXYZ(float *gx, float *gy, float *gz) {
   *gx = x * ADXL_LSB_G;                    // * = "put the value at that address"
   *gy = y * ADXL_LSB_G;
   *gz = z * ADXL_LSB_G;
+  return true;                             // [F1] good reading
 }
 
 // [S3] RMS of ONE axis, with the DC part (gravity + sensor offset) removed.
@@ -223,7 +231,8 @@ void tempTask(void *pv) {
 
 // [S2] vibTask is woken by the timer: one read per beat, 400 reads per second.
 void vibTask(void *pv) {
-  uint32_t idx = 0;      // [S3] next buffer slot to fill (0..255)
+  uint32_t idx   = 0;    // [S3] next buffer slot to fill (0..255)
+  uint8_t  fails = 0;    // [F1] failed reads IN A ROW (before the loop!)
 
   for (;;) {
     // 1. Sleep until the ISR taps us. Returns how many taps were waiting (normally 1).
@@ -234,7 +243,21 @@ void vibTask(void *pv) {
 
     // 3. [S3] ONE read per beat, X, Y and Z separately.
     float gx, gy, gz;
-    adxlReadXYZ(&gx, &gy, &gz);
+    if (!adxlReadXYZ(&gx, &gy, &gz)) {        // [F1] did the read fail?
+      vibErrors = vibErrors + 1;              // [F1] count it
+      fails = fails + 1;                      // [F1]
+      if (fails >= VIB_FAIL_LIMIT) {          // [F1] 5 in a row: real fault
+        vibSensorBad = true;                  // [F1]
+        while (!adxlBegin()) {                // [F1] try to restart the sensor
+          vTaskDelay(pdMS_TO_TICKS(1000));    // [F1] not back yet: wait 1 s, try again
+        }
+        ulTaskNotifyTake(pdTRUE, 0);          // [F1] throw away the taps from the wait
+        fails = 0;                            // [F1]
+        idx   = 0;                            // [F1] start a fresh window
+      }
+      continue;                               // [F1] skip the rest, go wait for the next beat
+    }
+    fails = 0;                                // [F1] good read: the "in a row" is broken
     vibReads = vibReads + 1;
 
     // 4. [S3] Store it in the next slot.
@@ -250,7 +273,13 @@ void vibTask(void *pv) {
       float rz = axisRms(bufZ, RMS_N);
       float total = sqrtf(rx * rx + ry * ry + rz * rz);   // combine the 3 axes
       vibRms = total;                                // for the report print
-      sendReading(SENSOR_VIB, total);                // [S4] the alarm gets RMS, once per window
+      if (total < VIB_MIN_RMS) {                     // [F1] too quiet to be real: frozen
+        vibSensorBad = true;                         // [F1]
+        adxlBegin();                                 // [F1] set it up again (it may be in standby)
+      } else {                                       // [F1]
+        vibSensorBad = false;                        // [F1] healthy window: clear the fault
+        sendReading(SENSOR_VIB, total);              // [S4] the alarm gets RMS, once per window
+      }                                              // [F1]
       idx = 0;                                       // without this: buffer overflow!
     }
   }
@@ -286,6 +315,9 @@ void alertTask(void *pv) {
       }
     }
 
+    bool vibFault = !adxlOk || vibSensorBad;   // [F1] note the ! : fault = NOT ok, or gone bad later
+    if (vibFault) vibHigh = 0;                 // [F1] can't trust the old count
+
     bool warm      = millis() > MQ5_WARMUP_MS;
     bool tempValid = !isnan(temp) && temp > -126.0f;
     bool tempAlarm = tempValid && temp > TEMP_LIMIT_C;
@@ -293,11 +325,14 @@ void alertTask(void *pv) {
     bool vibAlarm  = adxlOk && vibHigh >= VIB_DEBOUNCE_N;   // [S4] debounced
     bool alarm     = tempAlarm || gasAlarm || vibAlarm;
 
-    digitalWrite(PIN_LED, alarm);
-    digitalWrite(PIN_BUZZER, alarm);
+    // [F1] ALARM = on all the time.  FAULT = short beep every 3 s.  OK = silent.
+    bool beep = vibFault && (millis() % 3000 < 300);   // [F1]
+    digitalWrite(PIN_LED, alarm || beep);              // [F1]
+    digitalWrite(PIN_BUZZER, alarm || beep);           // [F1]
 
     // Build the whole snapshot first, OUTSIDE the lock ...
-    SystemStatus s = { temp, vib, (int)gas, tempAlarm, gasAlarm, vibAlarm, alarm, millis() };
+    SystemStatus s = { temp, vib, (int)gas, tempAlarm, gasAlarm, vibAlarm, alarm,
+                       vibFault, millis() };   // [F1] same order as in the struct
 
     // ... then hold the mutex only for the quick copy.
     xSemaphoreTake(statusMutex, portMAX_DELAY);
@@ -320,10 +355,11 @@ void reportTask(void *pv) {
     xSemaphoreGive(statusMutex);      // release BEFORE the slow Serial print
 
     bool warm = millis() > MQ5_WARMUP_MS;
-    Serial.printf("T=%.2fC  vibRMS=%.4fg  gas=%d%s  | %s%s%s\n",
+    Serial.printf("T=%.2fC  vibRMS=%.4fg  gas=%d%s  | %s%s%s%s\n",      // [F1] four %s after the |
                   s.temp, s.vib, s.gas, warm ? "" : " (warming)",
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
-                  s.vibAlarm ? "[VIB]" : "");
+                  s.vibAlarm ? "[VIB] " : "",                 // [F1] comma now, not );
+                  s.vibFault ? "[VIB SENSOR FAULT]" : "");    // [F1]
 
     // ONE snapshot of each counter; 5 blanks (%) -> 5 values, same order.
     uint32_t now      = isrCount;
@@ -334,6 +370,7 @@ void reportTask(void *pv) {
                   (unsigned long)vibMissed,                  // -> 3rd %lu
                   (float)vibRms,                             // -> %.4f   (note the comma now!)
                   (int)WiFi.softAPgetStationNum());          // -> %d     [W1] phones connected
+    Serial.printf("i2c errors: %lu\n", (unsigned long)vibErrors);   // [F1] %lu, not &lu
     lastCount = now;
     lastReads = nowReads;
 
@@ -354,8 +391,10 @@ void reportTask(void *pv) {
 
 // ---------- Web: the dashboard ----------
 // [D1] "/" -> send the whole dashboard page. Happens ONCE per phone, when the page opens.
+//      send_P sends PAGE_HTML straight from flash. Plain send() would first COPY all
+//      ~11 KB of it into RAM (a String on the heap) every time the page is opened.
 void handleRoot() {
-  server.send(200, "text/html", PAGE_HTML);
+  server.send_P(200, "text/html", PAGE_HTML);
 }
 
 // [D1] Turn a bool into the JSON words true / false.
@@ -384,7 +423,7 @@ void handleData() {
            R"("alarm":%s,"uptime":%lu,"reset":"%s","missed":%lu,"clients":%d})",
            tempValid ? s.temp : 0.0f, tf(tempValid), tf(s.tempAlarm), TEMP_LIMIT_C,        // line 1: 4
            s.gas, tf(s.gasAlarm), GAS_LIMIT_ADC, tf(warm), warmLeft,                        // line 2: 5
-           s.vib, tf(adxlOk), tf(s.vibAlarm), VIBRATION_LIMIT_G_RMS,                        // line 3: 4
+           s.vib, tf(!s.vibFault), tf(s.vibAlarm), VIBRATION_LIMIT_G_RMS,   // [F1] line 3: 4
            tf(s.alarm), (unsigned long)(now / 1000), bootReason,                            // line 4: 5
            (unsigned long)vibMissed, (int)WiFi.softAPgetStationNum());
 
@@ -429,7 +468,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v6 step 1 (live dashboard) ==");     // [D1]
+  Serial.println("\n== Safety Monitor v6 step 2a (vibration sensor fault) ==");     // [F1]
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
