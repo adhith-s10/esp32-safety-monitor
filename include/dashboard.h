@@ -153,8 +153,9 @@ function show(d) {
   if (!d.tempValid) setCard('T', null, '--', d.tempLimit, 'warn', 'NO SENSOR', 'limit ' + d.tempLimit.toFixed(1) + ' \u00b0C');
   else setCard('T', d.temp, d.temp.toFixed(1), d.tempLimit, d.tempAlarm ? 'bad' : 'ok', d.tempAlarm ? 'ALARM' : 'OK', 'limit ' + d.tempLimit.toFixed(1) + ' \u00b0C');
 
-  // Gas (no alarm while the heater warms up)
-  if (!d.warm) setCard('G', d.gas, d.gas, d.gasLimit, 'warn', 'WARMING UP', 'limit ' + d.gasLimit);
+  // Gas (no alarm while the heater warms up). [F2] broken sensor is checked first.
+  if (!d.gasOk) setCard('G', null, '--', d.gasLimit, 'warn', 'NO SENSOR', 'limit ' + d.gasLimit);
+  else if (!d.warm) setCard('G', d.gas, d.gas, d.gasLimit, 'warn', 'WARMING UP', 'limit ' + d.gasLimit);
   else setCard('G', d.gas, d.gas, d.gasLimit, d.gasAlarm ? 'bad' : 'ok', d.gasAlarm ? 'ALARM' : 'OK', 'limit ' + d.gasLimit);
 
   // Vibration
@@ -171,14 +172,18 @@ function show(d) {
     b.className = 'banner bad';
     $('bTitle').textContent = '\u26a0 ALARM';
     $('bText').textContent = what.join(' \u00b7 ') + ' \u2014 buzzer is sounding on the board.';
+  } else if (!d.tempValid || !d.gasOk || !d.vibOk) {     // [F2][F3] BEFORE warming up, so a fault is never hidden
+    const bad = [];
+    if (!d.gasOk) bad.push('Gas');
+    if (!d.tempValid) bad.push('Temperature');
+    if (!d.vibOk) bad.push('Vibration');
+    b.className = 'banner warn';
+    $('bTitle').textContent = 'SENSOR FAULT';
+    $('bText').textContent = bad.join(' \u00b7 ') + ' sensor not working. It is NOT being checked - look at the wiring.';
   } else if (!d.warm) {
     b.className = 'banner warn';
     $('bTitle').textContent = 'WARMING UP';
     $('bText').textContent = 'Gas sensor ready in ' + d.warmLeft + ' s. Temperature and vibration are already active.';
-  } else if (!d.tempValid || !d.vibOk) {
-    b.className = 'banner warn';
-    $('bTitle').textContent = 'CHECK SENSORS';
-    $('bText').textContent = 'A sensor is not responding. Readings for it are not being checked.';
   } else {
     b.className = 'banner ok';
     $('bTitle').textContent = 'ALL CLEAR';

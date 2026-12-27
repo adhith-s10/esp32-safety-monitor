@@ -1,4 +1,4 @@
-// Factory-floor safety monitor - v6 step 2a (vibration sensor-fault detection)
+// Factory-floor safety monitor - v6 step 2b (sensor-fault detection: vibration, gas, temperature)
 //
 //   hardware timer (400 Hz) --> ISR --taps--> vibTask (core 1) --> buffer --> RMS
 //
@@ -15,7 +15,7 @@
 //                                                     "/data" -> JSON numbers (every 1 s)
 //
 // Lines marked [S1]..[S4] were added in v4, [W1]..[W4] in v5, [D1] in v6 step 1,
-// [F1] in v6 step 2a.
+// [F1] in v6 step 2a (vibration fault), [F2] gas fault and [F3] temperature fault in step 2b.
 
 #include <Arduino.h>
 #include <Wire.h>
@@ -60,6 +60,11 @@ const float    VIBRATION_LIMIT_G_RMS = 0.05f;
 const uint8_t  VIB_DEBOUNCE_N        = 3;   // [S4] windows in a row (3 x 0.64 s = ~2 s)
 const uint8_t  VIB_FAIL_LIMIT        = 5;        // [F1] failed reads in a row = fault
 const float    VIB_MIN_RMS           = 0.001f;   // [F1] below this = sensor frozen (a healthy one reads ~0.0105)
+const int      GAS_MIN_ADC           = 50;       // [F2] below this = wire off / no power (clean air reads ~435)
+const float    TEMP_MIN_C            = -55.0f;   // [F3] DS18B20 can't measure below this (-127 = "no answer")
+const float    TEMP_MAX_C            = 125.0f;   // [F3] ... or above this
+const float    TEMP_POWERON_C        = 85.0f;    // [F3] value the DS18B20 holds right after power-on, not a real reading
+const uint8_t  SENSOR_FAIL_LIMIT     = 3;        // [F2][F3] bad readings in a row = fault
 const char     *bootReason = "unknown";   // [W4] why the board last started - written once, in setup()
 
 // ---------- Shared objects ----------
@@ -80,13 +85,15 @@ struct SystemStatus {
   bool     gasAlarm;
   bool     vibAlarm;
   bool     alarm;
-  bool     vibFault;     // [F1] true = vibration sensor not working (keep it BEFORE updatedMs)
+  bool     tempFault;    // [F3] true = temperature sensor not working
+  bool     gasFault;     // [F2] true = gas sensor not working
+  bool     vibFault;     // [F1] true = vibration sensor not working
   uint32_t updatedMs;
 };
 
 QueueHandle_t     readingQueue;   // sensor tasks -> alert task
 SemaphoreHandle_t statusMutex;    // protects `status`
-SystemStatus      status = { NAN, 0, 0, false, false, false, false, false, 0 };   // [F1] five "false" now
+SystemStatus      status = { NAN, 0, 0, false, false, false, false, false, false, false, 0 };   // [F2][F3] seven "false" now
 
 TaskHandle_t hTemp = NULL, hVib = NULL, hGas = NULL, hAlert = NULL, hReport = NULL, hWeb = NULL;   // [W2] hWeb
 
@@ -224,7 +231,9 @@ void sendReading(SensorId id, float value) {
 void tempTask(void *pv) {
   for (;;) {
     tempSensor.requestTemperatures();
-    sendReading(SENSOR_TEMP, tempSensor.getTempCByIndex(0));
+    float t = tempSensor.getTempCByIndex(0);   // [F3] keep the value so we can check it
+    sendReading(SENSOR_TEMP, t);               // [F3] send it even if bad: alertTask decides
+    if (t < TEMP_MIN_C) tempSensor.begin();    // [F3] no answer: search the wire again, so it can recover
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
@@ -297,11 +306,32 @@ void alertTask(void *pv) {
   float temp = NAN, vib = 0, gas = 0;
   Reading r;
   uint8_t vibHigh = 0;     // [S4] RMS windows IN A ROW above the limit (before the loop!)
+  uint8_t gasBad  = 0;     // [F2] bad gas readings IN A ROW
+  uint8_t tempBad = 0;     // [F3] bad temperature readings IN A ROW
 
   for (;;) {
     if (xQueueReceive(readingQueue, &r, pdMS_TO_TICKS(200)) == pdTRUE) {
-      if (r.id == SENSOR_TEMP) temp = r.value;
-      if (r.id == SENSOR_GAS)  gas  = r.value;
+      // [F3] Temperature: keep only believable values. A bad one is counted, NOT stored,
+      //      so `temp` stays at the last good value.
+      if (r.id == SENSOR_TEMP) {
+        bool bad = r.value < TEMP_MIN_C || r.value > TEMP_MAX_C || r.value == TEMP_POWERON_C;   // [F3]
+        if (bad) {                                                    // [F3]
+          if (tempBad < SENSOR_FAIL_LIMIT) tempBad = tempBad + 1;     // [F3] saturate, like vibHigh
+        } else {                                                      // [F3]
+          tempBad = 0;                                                // [F3] "in a row" is broken
+          temp = r.value;                                             // [F3] store good values only
+        }
+      }
+
+      // [F2] Gas: too LOW means broken. Too HIGH is never called a fault - it must stay an ALARM.
+      if (r.id == SENSOR_GAS) {
+        gas = r.value;
+        if (gas < GAS_MIN_ADC) {                                      // [F2]
+          if (gasBad < SENSOR_FAIL_LIMIT) gasBad = gasBad + 1;        // [F2]
+        } else {                                                      // [F2]
+          gasBad = 0;                                                 // [F2]
+        }
+      }
 
       // [S4] Count ONLY when a vibration message arrives (once per window).
       if (r.id == SENSOR_VIB) {
@@ -317,22 +347,25 @@ void alertTask(void *pv) {
 
     bool vibFault = !adxlOk || vibSensorBad;   // [F1] note the ! : fault = NOT ok, or gone bad later
     if (vibFault) vibHigh = 0;                 // [F1] can't trust the old count
+    bool gasFault  = gasBad  >= SENSOR_FAIL_LIMIT;   // [F2]
+    bool tempFault = tempBad >= SENSOR_FAIL_LIMIT;   // [F3]
+    bool anyFault  = vibFault || gasFault || tempFault;   // [F2][F3]
 
     bool warm      = millis() > MQ5_WARMUP_MS;
-    bool tempValid = !isnan(temp) && temp > -126.0f;
-    bool tempAlarm = tempValid && temp > TEMP_LIMIT_C;
+    // [F3] Uses the last GOOD value. If a fire burns through the wire at 60 C, the alarm stays ON.
+    bool tempAlarm = !isnan(temp) && temp > TEMP_LIMIT_C;
     bool gasAlarm  = warm && gas > GAS_LIMIT_ADC;
     bool vibAlarm  = adxlOk && vibHigh >= VIB_DEBOUNCE_N;   // [S4] debounced
     bool alarm     = tempAlarm || gasAlarm || vibAlarm;
 
     // [F1] ALARM = on all the time.  FAULT = short beep every 3 s.  OK = silent.
-    bool beep = vibFault && (millis() % 3000 < 300);   // [F1]
+    bool beep = anyFault && (millis() % 3000 < 300);   // [F2][F3] any broken sensor beeps
     digitalWrite(PIN_LED, alarm || beep);              // [F1]
     digitalWrite(PIN_BUZZER, alarm || beep);           // [F1]
 
     // Build the whole snapshot first, OUTSIDE the lock ...
     SystemStatus s = { temp, vib, (int)gas, tempAlarm, gasAlarm, vibAlarm, alarm,
-                       vibFault, millis() };   // [F1] same order as in the struct
+                       tempFault, gasFault, vibFault, millis() };   // [F2][F3] same order as in the struct
 
     // ... then hold the mutex only for the quick copy.
     xSemaphoreTake(statusMutex, portMAX_DELAY);
@@ -355,10 +388,12 @@ void reportTask(void *pv) {
     xSemaphoreGive(statusMutex);      // release BEFORE the slow Serial print
 
     bool warm = millis() > MQ5_WARMUP_MS;
-    Serial.printf("T=%.2fC  vibRMS=%.4fg  gas=%d%s  | %s%s%s%s\n",      // [F1] four %s after the |
+    Serial.printf("T=%.2fC  vibRMS=%.4fg  gas=%d%s  | %s%s%s%s%s%s\n",      // [F2][F3] six %s after the |
                   s.temp, s.vib, s.gas, warm ? "" : " (warming)",
                   s.tempAlarm ? "[TEMP] " : "", s.gasAlarm ? "[GAS] " : "",
                   s.vibAlarm ? "[VIB] " : "",                 // [F1] comma now, not );
+                  s.tempFault ? "[TEMP SENSOR FAULT] " : "",  // [F3]
+                  s.gasFault ? "[GAS SENSOR FAULT] " : "",    // [F2]
                   s.vibFault ? "[VIB SENSOR FAULT]" : "");    // [F1]
 
     // ONE snapshot of each counter; 5 blanks (%) -> 5 values, same order.
@@ -412,17 +447,17 @@ void handleData() {
   uint32_t now       = millis();
   bool     warm      = now > MQ5_WARMUP_MS;
   unsigned long warmLeft = warm ? 0 : (MQ5_WARMUP_MS - now + 999) / 1000;   // seconds, rounded up
-  bool     tempValid = !isnan(s.temp) && s.temp > -126.0f;   // same rule as alertTask
+  bool     tempValid = !isnan(s.temp) && !s.tempFault;   // [F3] alertTask already decided
   // JSON can't contain "nan", so a missing temperature is sent as 0 + tempValid:false.
 
-  // 18 blanks (%) -> 18 values, same order. R"( ... )" = raw string: the " inside need no \.
+  // 19 blanks (%) -> 19 values, same order. R"( ... )" = raw string: the " inside need no \.
   snprintf(jsonBuf, sizeof(jsonBuf),
            R"({"temp":%.2f,"tempValid":%s,"tempAlarm":%s,"tempLimit":%.1f,)"
-           R"("gas":%d,"gasAlarm":%s,"gasLimit":%d,"warm":%s,"warmLeft":%lu,)"
+           R"("gas":%d,"gasOk":%s,"gasAlarm":%s,"gasLimit":%d,"warm":%s,"warmLeft":%lu,)"
            R"("vib":%.4f,"vibOk":%s,"vibAlarm":%s,"vibLimit":%.3f,)"
            R"("alarm":%s,"uptime":%lu,"reset":"%s","missed":%lu,"clients":%d})",
            tempValid ? s.temp : 0.0f, tf(tempValid), tf(s.tempAlarm), TEMP_LIMIT_C,        // line 1: 4
-           s.gas, tf(s.gasAlarm), GAS_LIMIT_ADC, tf(warm), warmLeft,                        // line 2: 5
+           s.gas, tf(!s.gasFault), tf(s.gasAlarm), GAS_LIMIT_ADC, tf(warm), warmLeft,       // [F2] line 2: 6
            s.vib, tf(!s.vibFault), tf(s.vibAlarm), VIBRATION_LIMIT_G_RMS,   // [F1] line 3: 4
            tf(s.alarm), (unsigned long)(now / 1000), bootReason,                            // line 4: 5
            (unsigned long)vibMissed, (int)WiFi.softAPgetStationNum());
@@ -468,7 +503,7 @@ void setup() {
   Wire.setClock(400000);              // [S2] I2C fast mode: 4x faster reads
   tempSensor.begin();
 
-  Serial.println("\n== Safety Monitor v6 step 2a (vibration sensor fault) ==");     // [F1]
+  Serial.println("\n== Safety Monitor v6 step 2b (sensor faults: vib, gas, temp) ==");     // [F2][F3]
   Serial.printf("Arduino core %d.%d.%d\n", ESP_ARDUINO_VERSION_MAJOR,
                 ESP_ARDUINO_VERSION_MINOR, ESP_ARDUINO_VERSION_PATCH);
   Serial.printf("DS18B20 devices found: %d\n", tempSensor.getDeviceCount());
